@@ -86,8 +86,13 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 {
 	std::filesystem::create_directory(outDir);
 	std::ofstream of((outDir / "addNames.py").string());
+	of << "import os\n";
+	of << "import ida_bytes\n";
 	of << "import ida_funcs\n";
-	of << "import idaapi\n\n";
+	of << "import ida_idaapi\n";
+	of << "import ida_name\n";
+	of << "import ida_typeinf\n";
+	of << "import ida_ua\n\n";
 
 	for (auto lib : app.libs) {
 		std::string lib_prefix = lib->GetName();
@@ -100,15 +105,15 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 				if (fnSize > 0) {
 					of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
 				}
-				of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
+				of << std::format("ida_name.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
 				if (dartFn->HasMorphicCode()) {
 					const auto payloadAddr = dartFn->PayloadAddress();
 					const auto morphicAddr = dartFn->MonomorphicAddress();
 					if (payloadAddr != 0 && payloadAddr != ep) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("ida_name.set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_prefix, name.c_str(), ep);
 					}
 					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("ida_name.set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_prefix, name.c_str(), ep);
 					}
 				}
 			}
@@ -123,7 +128,7 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		std::replace(name.begin(), name.end(), '>', '@');
 		std::replace(name.begin(), name.end(), ',', '&');
 		std::replace(name.begin(), name.end(), ' ', '_');
-		of << std::format("idaapi.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
+		of << std::format("ida_name.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
 		if (stub->Size() == 0)
 			continue;
 		of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
@@ -134,22 +139,30 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	//   use header file then adding comment is much faster
 	auto comments = DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
 	of << R"CBLOCK(
-import ida_struct
-import os
 def create_Dart_structs():
-	sid1 = idc.get_struc_id("DartThread")
-	if sid1 != idc.BADADDR:
-		return sid1, idc.get_struc_id("DartObjectPool")
-	hdr_file = os.path.join(os.path.dirname(__file__), 'ida_dart_struct.h')
-	idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
-	sid1 = idc.import_type(-1, "DartThread")
-	sid2 = idc.import_type(-1, "DartObjectPool")
-	struc = ida_struct.get_struc(sid2)
+    sid1 = ida_typeinf.get_named_type_tid("DartThread")
+    if sid1 != ida_idaapi.BADADDR:
+        return sid1, ida_typeinf.get_named_type_tid("DartObjectPool")
+    hdr_file = os.path.join(os.path.dirname(__file__), 'ida_dart_struct.h')
+    ida_typeinf.idc_parse_types(hdr_file, ida_typeinf.PT_FILE)
+    sid1 = ida_typeinf.get_named_type_tid("DartThread")
+    sid2 = ida_typeinf.get_named_type_tid("DartObjectPool")
+    if sid1 == ida_idaapi.BADADDR or sid2 == ida_idaapi.BADADDR:
+        print('Failed to create Dart structs from', hdr_file)
+        return sid1, sid2
+    tif = ida_typeinf.tinfo_t()
+    if tif.get_type_by_tid(sid2) and tif.is_udt():
+        udm = ida_typeinf.udm_t()
+        def set_member_cmt(offset, cmt):
+            udm.offset = offset * 8
+            idx = tif.find_udm(udm, ida_typeinf.STRMEM_OFFSET)
+            if idx != -1:
+                tif.set_udm_cmt(idx, cmt, False)
 )CBLOCK";
 	for (const auto& [offset, comment] : comments) {
-		of << "\tida_struct.set_member_cmt(ida_struct.get_member(struc, " << offset << "), '''" << comment << "''', True)\n";
+		of << "        set_member_cmt(" << offset << ", '''" << comment << "''')\n";
 	}
-	of << "\treturn sid1, sid2\n";
+	of << "    return sid1, sid2\n";
 	of << "thrs, pps = create_Dart_structs()\n";
 
 	of << "print('Applying Thread and Object Pool struct')\n";
@@ -246,8 +259,9 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 {
 	Disassembler disasmer;
 
-	of << "import ida_ua\n";
 	of << "insn = ida_ua.insn_t()\n";
+	of << "thrs_path = [thrs]\n";
+	of << "pps_path = [pps]\n";
 
 	for (auto lib : app.libs) {
 		if (lib->isInternal)
@@ -271,14 +285,12 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 						else if (insn.ops[j].type == ARM64_OP_MEM)
 							reg = insn.ops[j].mem.base;
 						if (reg == CSREG_DART_THR) {
-							of << "ida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "idc.op_stroff(insn, " << (int)j << ", thrs, 0)\n";
+							of << "if ida_ua.decode_insn(insn, " << insn.address() << "): ida_bytes.op_stroff(insn, " << (int)j << ", thrs_path, 0)\n";
 							break;
 						}
 						else if (reg == CSREG_DART_PP) {
 							// TODO: if it is not MEM operand, reg cannot be struct offset
-							of << "ida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "idc.op_stroff(insn, " << (int)j << ", pps, 0)\n";
+							of << "if ida_ua.decode_insn(insn, " << insn.address() << "): ida_bytes.op_stroff(insn, " << (int)j << ", pps_path, 0)\n";
 							break;
 						}
 					}
